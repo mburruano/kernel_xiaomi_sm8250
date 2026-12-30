@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout fork (for config.gz)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -28,11 +28,11 @@ jobs:
       - name: Prepare clean tree at target commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
           INPUT_SHA: ${{ inputs.commit_sha }}
+          TARGET_REPO: "gpablo1/android_kernel_xiaomi_sm8250_los"
         run: |
           if [ ! -f config.gz ]; then
-            echo "Errore: carica prima config.gz nella radice del fork."
+            echo "Errore: config.gz non trovato nella radice del tuo fork."
             exit 1
           fi
           cp config.gz /tmp/config.gz
@@ -45,42 +45,37 @@ jobs:
             FULL_SHA="$TARGET_SHA"
           else
             FULL_SHA=""
-            for API_URL in \
-              "https://api.github.com/repos/${GH_REPO}/commits/${TARGET_SHA}" \
-              "https://api.github.com/repos/EmanuelCN/kernel_xiaomi_sm8250/commits/${TARGET_SHA}"; do
-              RESP=$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL" 2>/dev/null || \
-                     curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL" 2>/dev/null || true)
-              if [ -n "$RESP" ]; then
-                FULL_SHA=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)
-              fi
-              if [ "${#FULL_SHA}" -eq 40 ]; then
-                break
-              fi
-            done
+            API_URL="https://api.github.com/repos/${TARGET_REPO}/commits/${TARGET_SHA}"
+            RESP=$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL" 2>/dev/null || \
+                   curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL" 2>/dev/null || true)
+            if [ -n "$RESP" ]; then
+              FULL_SHA=$(printf '%s' "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)
+            fi
+            if [ "${#FULL_SHA}" -ne 40 ]; then
+              FULL_SHA=$(curl -fsSL "https://github.com/${TARGET_REPO}/commit/${TARGET_SHA}.patch" 2>/dev/null | head -n 1 | awk '{print $2}' || true)
+            fi
           fi
 
           if [ "${#FULL_SHA}" -ne 40 ]; then
-            echo "Errore: impossibile ricavare lo SHA completo a 40 caratteri per ${TARGET_SHA}."
-            echo "Copia i 40 caratteri dalla pagina del commit e incollali nel campo commit_sha di Run workflow."
+            echo "Errore: impossibile risolvere i 40 caratteri per ${TARGET_SHA}. Incolla lo SHA completo in Run workflow."
             exit 1
           fi
           echo "Commit completo risolto: ${FULL_SHA}"
 
+          rm -rf /tmp/kernel_src
+          mkdir -p /tmp/kernel_src
+          cd /tmp/kernel_src
+          git init
           git config core.abbrev 12
-          git remote add upstream https://github.com/EmanuelCN/kernel_xiaomi_sm8250.git 2>/dev/null || true
-          git fetch --depth=1 upstream "$FULL_SHA" || git fetch --depth=1 origin "$FULL_SHA" || true
+          git remote add origin "https://github.com/${TARGET_REPO}.git"
 
-          if git cat-file -e "${FULL_SHA}^{commit}" 2>/dev/null; then
-            echo "Checkout Git diretto di ${FULL_SHA}..."
-            git checkout --force "$FULL_SHA"
-            git clean -fdx
+          if git fetch --depth=1 origin "$FULL_SHA"; then
+            git checkout --force FETCH_HEAD
           else
-            echo "Fetch Git non consentito per commit di un altro fork; scarico tarball sorgente..."
-            curl -fL -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/EmanuelCN/kernel_xiaomi_sm8250/tarball/${FULL_SHA}" -o /tmp/src.tar.gz || \
-            curl -fL "https://github.com/EmanuelCN/kernel_xiaomi_sm8250/archive/${FULL_SHA}.tar.gz" -o /tmp/src.tar.gz
-            find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-            tar -xzf /tmp/src.tar.gz --strip-components=1
+            echo "Fetch Git diretto non consentito; scarico archivio sorgente..."
+            rm -rf /tmp/kernel_src/* /tmp/kernel_src/.git
+            curl -fL "https://github.com/${TARGET_REPO}/archive/${FULL_SHA}.tar.gz" -o /tmp/src.tar.gz
+            tar -xzf /tmp/src.tar.gz -C /tmp/kernel_src --strip-components=1
             rm -f /tmp/src.tar.gz
           fi
 
@@ -90,10 +85,8 @@ jobs:
           for REF in \
             "HEAD" \
             "refs/heads/main" \
-            "refs/heads/mirror-goog-main-llvm-toolchain-source" \
-            "refs/heads/master-plus-llvm" \
-            "refs/heads/master"; do
-            echo "Provo download clang-r596125 da ${REF}..."
+            "refs/heads/mirror-goog-main-llvm-toolchain-source"; do
+            echo "Provo download clang-r596125 da AOSP (${REF})..."
             rm -rf /tmp/clang/* /tmp/clang.tar.gz
             if curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${REF}/clang-r596125.tar.gz" -o /tmp/clang.tar.gz; then
               tar -xzf /tmp/clang.tar.gz -C /tmp/clang 2>/dev/null || true
@@ -102,8 +95,21 @@ jobs:
               fi
             fi
           done
+
           if [ ! -x /tmp/clang/bin/clang ]; then
-            echo "Toolchain disponibili su HEAD AOSP:"
+            for MIRROR in \
+              "https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r596125.git" \
+              "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r596125.git"; do
+              echo "Provo mirror toolchain: ${MIRROR}..."
+              rm -rf /tmp/clang
+              if git clone --depth=1 "$MIRROR" /tmp/clang 2>/dev/null && [ -x /tmp/clang/bin/clang ]; then
+                break
+              fi
+            done
+          fi
+
+          if [ ! -x /tmp/clang/bin/clang ]; then
+            echo "Toolchain presenti su HEAD AOSP:"
             curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/HEAD?format=TEXT" | base64 -d | grep "clang-r" || true
             echo "Errore: clang-r596125 non trovato."
             exit 1
@@ -113,6 +119,7 @@ jobs:
       - name: Configure KALLSYMS_ALL from phone config
         run: |
           export PATH="/tmp/clang/bin:$PATH"
+          cd /tmp/kernel_src
           SHORT_SHA=$(cat /tmp/short_sha)
           mkdir -p /tmp/out
           zcat /tmp/config.gz > /tmp/current.config
@@ -121,38 +128,50 @@ jobs:
           bash ./scripts/config --file /tmp/out/.config \
             --enable DEBUG_KERNEL \
             --enable KALLSYMS \
-            --enable KALLSYMS_ALL
+            --enable KALLSYMS_ALL \
+            --disable MODULE_SIG_FORCE
 
-          MAKE_ARGS="O=/tmp/out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
-          make $MAKE_ARGS olddefconfig
+          MAKE_ARGS=(
+            O=/tmp/out
+            ARCH=arm64
+            CC=clang
+            HOSTCC="gcc -std=gnu11"
+            HOSTCXX="g++ -std=gnu++14"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            LLVM=1
+            LLVM_IAS=1
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
 
-          python3 - << 'EOF'
-          allow = {"CONFIG_DEBUG_KERNEL", "CONFIG_KALLSYMS", "CONFIG_KALLSYMS_ALL"}
-          with open("/tmp/current.config") as f:
-              orig_y = {line.split("=")[0] for line in f if line.endswith("=y\n")}
-          out_lines = []
-          with open("/tmp/out/.config") as f:
-              for line in f:
-                  if line.endswith("=y\n"):
-                      key = line.split("=")[0]
-                      if key not in orig_y and key not in allow:
-                          out_lines.append(f"# {key} is not set\n")
-                          continue
-                  out_lines.append(line)
-          with open("/tmp/out/.config", "w") as f:
-              f.writelines(out_lines)
-          EOF
+          make "${MAKE_ARGS[@]}" olddefconfig
 
-          make $MAKE_ARGS olddefconfig
+          awk -F= '
+            NR==FNR { if ($2=="y") orig[$1]=1; next }
+            /=y$/ && !($1 in orig) && $1!="CONFIG_DEBUG_KERNEL" && $1!="CONFIG_KALLSYMS" && $1!="CONFIG_KALLSYMS_ALL" {
+              print "# " $1 " is not set"; next
+            }
+            { print }
+          ' /tmp/current.config /tmp/out/.config > /tmp/out/.config.clean
+          mv /tmp/out/.config.clean /tmp/out/.config
+
+          make "${MAKE_ARGS[@]}" olddefconfig
           python3 ./scripts/diffconfig /tmp/current.config /tmp/out/.config | tee /tmp/diffconfig.txt || true
           grep -q "^CONFIG_KALLSYMS_ALL=y" /tmp/out/.config
 
-          REL=$(make -s $MAKE_ARGS kernelrelease)
+          REL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
           echo "Kernel release rilevato: ${REL}"
           printf '' > /tmp/localver_arg
           if [[ "$REL" != *"-g${SHORT_SHA}"* ]]; then
             printf -- "-g%s" "$SHORT_SHA" > /tmp/localver_arg
-            echo "Kernel release allineato con suffisso -g${SHORT_SHA}"
           fi
 
       - name: Compile kernel
@@ -160,9 +179,24 @@ jobs:
           export PATH="/tmp/clang/bin:$PATH"
           export KBUILD_BUILD_USER="build-user"
           export KBUILD_BUILD_HOST="build-host"
+          cd /tmp/kernel_src
           LVER=$(cat /tmp/localver_arg)
 
-          make -j"$(nproc)" O=/tmp/out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+          make -j"$(nproc)" \
+            O=/tmp/out \
+            ARCH=arm64 \
+            CC=clang \
+            HOSTCC="gcc -std=gnu11" \
+            HOSTCXX="g++ -std=gnu++14" \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            READELF=llvm-readelf \
+            LLVM=1 \
+            LLVM_IAS=1 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
@@ -171,12 +205,12 @@ jobs:
 
           cat /tmp/out/include/config/kernel.release
           ls -lh /tmp/out/arch/arm64/boot/
-          mkdir -p artifacts artifacts/modules
-          cp /tmp/out/arch/arm64/boot/Image* artifacts/
-          cp /tmp/out/include/config/kernel.release artifacts/
-          cp /tmp/out/.config artifacts/final.config
-          cp /tmp/diffconfig.txt artifacts/ || true
-          find /tmp/out -name "*.ko" -exec cp {} artifacts/modules/ \; 2>/dev/null || true
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/modules"
+          cp /tmp/out/arch/arm64/boot/Image* "$GITHUB_WORKSPACE/artifacts/"
+          cp /tmp/out/include/config/kernel.release "$GITHUB_WORKSPACE/artifacts/"
+          cp /tmp/out/.config "$GITHUB_WORKSPACE/artifacts/final.config"
+          cp /tmp/diffconfig.txt "$GITHUB_WORKSPACE/artifacts/" || true
+          find /tmp/out -name "*.ko" -exec cp {} "$GITHUB_WORKSPACE/artifacts/modules/" \; 2>/dev/null || true
 
       - name: Upload compiled kernel
         uses: actions/upload-artifact@v4
