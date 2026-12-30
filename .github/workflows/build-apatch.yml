@@ -1,0 +1,87 @@
+name: Build Kernel (KALLSYMS_ALL)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            cpio curl git kmod lz4 zstd python3 python-is-python3 \
+            device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Prepare clean tree at target commit
+        run: |
+          if [ ! -f config.gz ]; then
+            echo "Errore: carica prima config.gz nella radice del fork."
+            exit 1
+          fi
+          cp config.gz /tmp/config.gz
+          git fetch origin d89d82518182 || true
+          git checkout --force d89d82518182
+          git clean -fdx
+
+      - name: Download Android Clang r596125
+        run: |
+          mkdir -p /tmp/clang
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r596125.tar.gz" -o /tmp/clang.tar.gz || true
+          tar -xzf /tmp/clang.tar.gz -C /tmp/clang 2>/dev/null || true
+          if [ ! -x /tmp/clang/bin/clang ]; then
+            rm -rf /tmp/clang/*
+            curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r596125.tar.gz" -o /tmp/clang.tar.gz
+            tar -xzf /tmp/clang.tar.gz -C /tmp/clang
+          fi
+          if [ ! -x /tmp/clang/bin/clang ]; then
+            echo "Errore: clang-r596125 non trovato sugli head AOSP; occorre verificare il mirror della toolchain."
+            exit 1
+          fi
+          /tmp/clang/bin/clang --version
+
+      - name: Configure KALLSYMS_ALL from phone config
+        run: |
+          export PATH="/tmp/clang/bin:$PATH"
+          mkdir -p /tmp/out
+          zcat /tmp/config.gz > /tmp/current.config
+          cp /tmp/current.config /tmp/out/.config
+          bash ./scripts/config --file /tmp/out/.config \
+            --enable DEBUG_KERNEL \
+            --enable KALLSYMS \
+            --enable KALLSYMS_ALL
+          make O=/tmp/out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+          python3 ./scripts/diffconfig /tmp/current.config /tmp/out/.config | tee /tmp/diffconfig.txt
+          grep -q "CONFIG_KALLSYMS_ALL=y" /tmp/out/.config
+
+      - name: Compile kernel
+        run: |
+          export PATH="/tmp/clang/bin:$PATH"
+          export KBUILD_BUILD_USER="build-user"
+          export KBUILD_BUILD_HOST="build-host"
+          make -j"$(nproc)" O=/tmp/out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          cat /tmp/out/include/config/kernel.release
+          ls -lh /tmp/out/arch/arm64/boot/
+          mkdir -p artifacts
+          cp /tmp/out/arch/arm64/boot/Image* artifacts/
+          cp /tmp/out/include/config/kernel.release artifacts/
+          cp /tmp/out/.config artifacts/final.config
+          cp /tmp/diffconfig.txt artifacts/
+
+      - name: Upload compiled kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-umi-kallsyms
+          path: artifacts/
