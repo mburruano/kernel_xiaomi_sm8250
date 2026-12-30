@@ -6,23 +6,27 @@ on:
       commit_sha:
         description: "Commit SHA del kernel (12 o 40 caratteri)"
         required: false
-        default: "d89d82518182"
+        default: "d89d8251818254baf906131526e657ec97c6e9aa"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout fork (for config.gz)
+      - name: Checkout fork (only config.gz)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            config.gz
+          sparse-checkout-cone-mode: false
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
-            cpio curl file git kmod lz4 rsync zstd python3 python-is-python3 \
+            cpio curl file git kmod lz4 perl rsync zstd python3 python-is-python3 \
             device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Prepare clean tree at target commit
@@ -37,7 +41,7 @@ jobs:
           fi
           cp config.gz /tmp/config.gz
 
-          TARGET_SHA=$(printf '%s' "${INPUT_SHA:-d89d82518182}" | tr -d '[:space:]')
+          TARGET_SHA=$(printf '%s' "${INPUT_SHA:-d89d8251818254baf906131526e657ec97c6e9aa}" | tr -d '[:space:]')
           SHORT_SHA="${TARGET_SHA:0:12}"
           printf '%s' "$SHORT_SHA" > /tmp/short_sha
 
@@ -57,7 +61,7 @@ jobs:
           fi
 
           if [ "${#FULL_SHA}" -ne 40 ]; then
-            echo "Errore: impossibile risolvere i 40 caratteri per ${TARGET_SHA}. Incolla lo SHA completo in Run workflow."
+            echo "Errore: impossibile risolvere i 40 caratteri per ${TARGET_SHA}."
             exit 1
           fi
           echo "Commit completo risolto: ${FULL_SHA}"
@@ -79,8 +83,45 @@ jobs:
             rm -f /tmp/src.tar.gz
           fi
 
+          if [ -f .gitmodules ]; then
+            echo "Trovato .gitmodules, inizializzo i submodule..."
+            cat .gitmodules
+            git submodule sync --recursive || true
+            git submodule update --init --recursive --depth=1 || \
+            git submodule update --init --recursive || true
+          fi
+
+          if [ ! -f drivers/kernelsu/Kconfig ]; then
+            echo "drivers/kernelsu/Kconfig non presente: creo stub minimale (CONFIG_KSU resta disattivato)..."
+            KSU_TARGET=$(readlink -m drivers/kernelsu)
+            mkdir -p "$KSU_TARGET"
+            cat << 'EOF' > "$KSU_TARGET/Kconfig"
+          menu "KernelSU"
+          config KSU
+          	bool "KernelSU function support"
+          	default n
+          endmenu
+          EOF
+            : > "$KSU_TARGET/Makefile"
+          fi
+
+          test -f drivers/kernelsu/Kconfig
+          echo "Verifica drivers/kernelsu/Kconfig superata."
+
+      - name: Cache Android Clang r596125
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clang
+          key: android-clang-r596125-v1
+
       - name: Download Android Clang r596125
         run: |
+          if [ -x /tmp/clang/bin/clang ]; then
+            echo "Clang r596125 già presente in cache."
+            /tmp/clang/bin/clang --version
+            exit 0
+          fi
+
           mkdir -p /tmp/clang
           for REF in \
             "HEAD" \
@@ -90,6 +131,7 @@ jobs:
             rm -rf /tmp/clang/* /tmp/clang.tar.gz
             if curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${REF}/clang-r596125.tar.gz" -o /tmp/clang.tar.gz; then
               tar -xzf /tmp/clang.tar.gz -C /tmp/clang 2>/dev/null || true
+              rm -f /tmp/clang.tar.gz
               if [ -x /tmp/clang/bin/clang ]; then
                 break
               fi
@@ -97,20 +139,6 @@ jobs:
           done
 
           if [ ! -x /tmp/clang/bin/clang ]; then
-            for MIRROR in \
-              "https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r596125.git" \
-              "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r596125.git"; do
-              echo "Provo mirror toolchain: ${MIRROR}..."
-              rm -rf /tmp/clang
-              if git clone --depth=1 "$MIRROR" /tmp/clang 2>/dev/null && [ -x /tmp/clang/bin/clang ]; then
-                break
-              fi
-            done
-          fi
-
-          if [ ! -x /tmp/clang/bin/clang ]; then
-            echo "Toolchain presenti su HEAD AOSP:"
-            curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/HEAD?format=TEXT" | base64 -d | grep "clang-r" || true
             echo "Errore: clang-r596125 non trovato."
             exit 1
           fi
@@ -129,14 +157,23 @@ jobs:
             --enable DEBUG_KERNEL \
             --enable KALLSYMS \
             --enable KALLSYMS_ALL \
+            --disable KSU \
             --disable MODULE_SIG_FORCE
+
+          DTC_ARGS=()
+          if [ ! -f scripts/dtc/Makefile ] && command -v dtc >/dev/null 2>&1; then
+            DTC_ARGS=(DTC_EXT="$(command -v dtc)")
+          elif grep -q 'DTC = \$(DTC_EXT)' scripts/Makefile.lib Makefile arch/arm64/Makefile 2>/dev/null; then
+            DTC_ARGS=(DTC_EXT="$(command -v dtc)")
+          fi
+          printf '%s\n' "${DTC_ARGS[@]}" > /tmp/dtc_args
 
           MAKE_ARGS=(
             O=/tmp/out
             ARCH=arm64
             CC=clang
-            HOSTCC="gcc -std=gnu11"
-            HOSTCXX="g++ -std=gnu++14"
+            HOSTCC="gcc -std=gnu11 -fcommon -Wno-deprecated-declarations -Wno-error"
+            HOSTCXX="g++ -std=gnu++14 -Wno-deprecated-declarations -Wno-error"
             LD=ld.lld
             AR=llvm-ar
             NM=llvm-nm
@@ -150,6 +187,7 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            "${DTC_ARGS[@]}"
           )
 
           make "${MAKE_ARGS[@]}" olddefconfig
@@ -169,10 +207,13 @@ jobs:
 
           REL=$(make -s "${MAKE_ARGS[@]}" kernelrelease)
           echo "Kernel release rilevato: ${REL}"
-          printf '' > /tmp/localver_arg
-          if [[ "$REL" != *"-g${SHORT_SHA}"* ]]; then
-            printf -- "-g%s" "$SHORT_SHA" > /tmp/localver_arg
+
+          CLEAN_REL="${REL%-dirty}"
+          if [[ "$CLEAN_REL" != *"-g${SHORT_SHA}"* ]]; then
+            CLEAN_REL="${CLEAN_REL}-g${SHORT_SHA}"
           fi
+          printf '%s' "$CLEAN_REL" > /tmp/target_release
+          echo "Kernel release finale impostato: ${CLEAN_REL}"
 
       - name: Compile kernel
         run: |
@@ -180,29 +221,36 @@ jobs:
           export KBUILD_BUILD_USER="build-user"
           export KBUILD_BUILD_HOST="build-host"
           cd /tmp/kernel_src
-          LVER=$(cat /tmp/localver_arg)
+          TARGET_REL=$(cat /tmp/target_release)
+          mapfile -t DTC_ARGS < <(grep -v '^$' /tmp/dtc_args || true)
 
-          make -j"$(nproc)" \
-            O=/tmp/out \
-            ARCH=arm64 \
-            CC=clang \
-            HOSTCC="gcc -std=gnu11" \
-            HOSTCXX="g++ -std=gnu++14" \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            READELF=llvm-readelf \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            ${LVER:+LOCALVERSION="$LVER"}
+          COMMON_ARGS=(
+            O=/tmp/out
+            ARCH=arm64
+            CC=clang
+            HOSTCC="gcc -std=gnu11 -fcommon -Wno-deprecated-declarations -Wno-error"
+            HOSTCXX="g++ -std=gnu++14 -Wno-deprecated-declarations -Wno-error"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            LLVM=1
+            LLVM_IAS=1
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            KERNELRELEASE="$TARGET_REL"
+            "${DTC_ARGS[@]}"
+          )
 
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" || \
+          make -j"$(nproc)" "${COMMON_ARGS[@]}" KALLSYMS_EXTRA_PASS=1
+
+          printf '%s\n' "$TARGET_REL" > /tmp/out/include/config/kernel.release
           cat /tmp/out/include/config/kernel.release
           ls -lh /tmp/out/arch/arm64/boot/
           mkdir -p "$GITHUB_WORKSPACE/artifacts/modules"
